@@ -211,8 +211,8 @@ static NSData *HdrContentLightLevelData(float maxCllNits, float maxFallNits) {
 // VideoToolbox tags every HDR (HLG/PQ) HEVC export with a Dolby Vision "dvvC"
 // configuration box inside the video sample entry, declaring the stream
 // Profile 8.4 (or equivalent) with rpu_present_flag=1 — even with
-// HDRMetadataInsertionMode = "None" above (both here and in convertVideo:),
-// which only suppresses the per-frame dynamic RPU payload, not this static
+// HDRMetadataInsertionMode = kVTHDRMetadataInsertionMode_None above (both
+// here and in convertVideo:), which only suppresses the per-frame dynamic RPU payload, not this static
 // container-level declaration. Verified by diffing the box tree of an iOS
 // vs. an Android export of the same HLG clip in the beat project: identical
 // hvcC/colr (primaries=9, transfer=18, matrix=9), but only the iOS file
@@ -789,8 +789,12 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
     // (conservative, machine-generated) trim pass over our HLG base layer, which
     // reads as darker / desaturated vs. the plain HLG. We author our own static
     // colour tags and want the base layer shown as-is, so disable it.
-    // kVTCompressionPropertyKey_HDRMetadataInsertionMode = "None".
-    @"HDRMetadataInsertionMode" : @"None",
+    // Use the real constant: its value is "HDRMetadataInsertionMode_None",
+    // and the bare string "None" used here before was silently ignored (RPU,
+    // NAL type 62, still on every frame; verified 2026-12-12 by counting
+    // NAL units in a test export).
+    (__bridge NSString *)kVTCompressionPropertyKey_HDRMetadataInsertionMode :
+        (__bridge NSString *)kVTHDRMetadataInsertionMode_None,
   } mutableCopy];
 
   NSDictionary *colorProps = @{
@@ -1205,7 +1209,8 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
     NSMutableDictionary *compression = [@{
       AVVideoAverageBitRateKey : @(bitrate),
       AVVideoProfileLevelKey : (__bridge NSString *)kVTProfileLevel_HEVC_Main10_AutoLevel,
-      @"HDRMetadataInsertionMode" : @"None",
+      (__bridge NSString *)kVTCompressionPropertyKey_HDRMetadataInsertionMode :
+          (__bridge NSString *)kVTHDRMetadataInsertionMode_None,
     } mutableCopy];
     NSDictionary *colorProps = @{
       AVVideoColorPrimariesKey : primariesTag,

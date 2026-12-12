@@ -30,6 +30,19 @@ semi-transparent yellow over a yellow background stays invisible in HDR too).
 * **PQ**: SDR white → 203 nits (BT.2408), clamped to `maxContentLightLevel`
   (or 10000).
 
+### `upliftMix` (HLG + BT.2020 only)
+
+`upliftMix < 1` blends the HLG signal above ("uplift": shadows lifted, whole
+frame brighter) with a "highlight" rendering in the signal domain:
+`E' = upliftMix * uplift + (1 - upliftMix) * highlight`. The highlight
+rendering puts SDR white at 203 nits (BT.2408) without lifting shadows and
+boosts bright near-white cores up to 3.5x; the boost is weakened per frame when
+more than 5 % of the frame glows (down to 0.25x at 30 %), smoothed over 0.5 s.
+The app uses `upliftMix: 0.5`, the same as the promo project's
+`scripts/hdr_convert3.py`. Reference: `encodeBlendedHlgPixel` in
+`lib/src/hdr_color_math.dart`, tested against that script's output in
+`test/hdr_color_math_test.dart`.
+
 Output is tagged BT.2020 primaries + HLG/PQ transfer + BT.2020 matrix (or
 BT.709 when `transfer: sdrRec709`).
 

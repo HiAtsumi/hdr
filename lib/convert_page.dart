@@ -442,6 +442,10 @@ class _ConvertPageState extends State<ConvertPage> {
       // dull compared to SDR. maxBoost defaults to 1.0 (glow off).
       maxBoost: 1.5,
       glowKnee: 0.8,
+      // Same look as the promo project's scripts/hdr_convert3.py: half this
+      // uplift rendering, half the highlight one (shadows kept down, bright
+      // near-white cores boosted).
+      upliftMix: 0.5,
     );
 
     var lastPreviewGeneration = -1;
@@ -493,6 +497,10 @@ class _ConvertPageState extends State<ConvertPage> {
       // dull compared to SDR. maxBoost defaults to 1.0 (glow off).
       maxBoost: 1.5,
       glowKnee: 0.8,
+      // Same look as the promo project's scripts/hdr_convert3.py: half this
+      // uplift rendering, half the highlight one (shadows kept down, bright
+      // near-white cores boosted).
+      upliftMix: 0.5,
     );
 
     var encoderFinished = false; // finish() まで成功したか

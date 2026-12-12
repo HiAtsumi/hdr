@@ -32,6 +32,7 @@ private const val COLOR_FormatYUVP010 = 54
 private const val OETF_LUT_N = 4096
 private const val COMP_LUT_N = 4096
 private const val COMP_LUT_MAX = 20f
+private const val HL_LUT_N = 4096 // highlight HLG LUTs, both indexed by sqrt(x)
 
 private enum class Transfer { SDR709, HLG, PQ }
 private enum class Primaries { REC709, P3, REC2020 }
@@ -58,6 +59,11 @@ class HdrVideoEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private var maxCllNits = 0.0f
     private var maxFallNits = 0.0f
     private var sdrWhiteNits = SDR_WHITE_NITS
+    // HLG + BT.2020 only: weight of the uplift rendering vs the highlight one
+    // (see "highlight HLG" in the companion); 1.0 == uplift only.
+    private var upliftMix = 1.0f
+    // Smoothed highlight boost strength of the last frame; < 0 before the first.
+    private var highlightStrength = -1.0f
 
     // Per-pixel conversion LUTs, (re)built by buildLuts() in setup() once the
     // colour params are known. Replace the per-pixel pow/ln/sqrt in
@@ -68,6 +74,10 @@ class HdrVideoEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private var oetfLut = FloatArray(0) // transfer OETF, domain per oetfSqrt
     private var oetfSqrt = false // true: LUT indexed by sqrt(signal) (PQ, steep near black)
     private var hlgCompLut = FloatArray(0) // HLG inverse-OOTF comp factor by BT.2020 luma
+    // Highlight HLG (only built when upliftMix < 1): HLG OETF and Yd^(-1/6),
+    // both indexed by sqrt(x) so the steep part near black stays accurate.
+    private var hlOetfLut = FloatArray(0)
+    private var hlGammaLut = FloatArray(0)
 
     private var encoder: MediaCodec? = null
     private var muxer: MediaMuxer? = null
@@ -149,6 +159,8 @@ class HdrVideoEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         maxCllNits = (call.argument<Double>("maxContentLightLevel") ?: 0.0).toFloat()
         maxFallNits = (call.argument<Double>("maxFrameAverageLightLevel") ?: 0.0).toFloat()
         sdrWhiteNits = (call.argument<Double>("sdrWhiteNits") ?: SDR_WHITE_NITS.toDouble()).toFloat()
+        upliftMix = (call.argument<Double>("upliftMix") ?: 1.0).toFloat().coerceIn(0f, 1f)
+        highlightStrength = -1.0f
         transfer = when (call.argument<String>("transfer")) {
             "sdrRec709" -> Transfer.SDR709
             "pq" -> Transfer.PQ
@@ -160,6 +172,7 @@ class HdrVideoEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             else -> Primaries.REC2020
         }
         if (transfer == Transfer.SDR709) primaries = Primaries.REC709
+        if (transfer != Transfer.HLG || primaries != Primaries.REC2020) upliftMix = 1.0f
 
         buildLuts()
 
@@ -508,6 +521,54 @@ class HdrVideoEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         } else {
             FloatArray(0)
         }
+        if (upliftMix < 1f) {
+            hlOetfLut = FloatArray(HL_LUT_N + 1) { i ->
+                val q = i.toFloat() / HL_LUT_N
+                hlgOetf(q * q)
+            }
+            hlGammaLut = FloatArray(HL_LUT_N + 1) { i ->
+                val q = maxOf(i.toFloat() / HL_LUT_N, 1.0e-3f) // sqrt(1e-6), the reference floor
+                q.pow(-1f / 3f) // == Yd^(-1/6)
+            }
+        } else {
+            hlOetfLut = FloatArray(0)
+            hlGammaLut = FloatArray(0)
+        }
+    }
+
+    // Interpolated lookup in a LUT indexed by sqrt(x), x in [0,1].
+    private fun sqrtLut(lut: FloatArray, x: Float): Float {
+        val pos = sqrt(x.coerceIn(0f, 1f)) * HL_LUT_N
+        val i = pos.toInt()
+        if (i >= HL_LUT_N) return lut[HL_LUT_N]
+        return lut[i] + (lut[i + 1] - lut[i]) * (pos - i)
+    }
+
+    // Highlight rendering of BT.2020 display light (nits) -> HLG signal into
+    // out[0..2]: inverse EOTF of a 1000-nit HLG display (E = Fd * Yd^(-1/6)), OETF.
+    private fun hlgFromNits2020(r: Float, g: Float, b: Float, out: FloatArray) {
+        val fr = (r / 1000f).coerceIn(0f, 1f)
+        val fg = (g / 1000f).coerceIn(0f, 1f)
+        val fb = (b / 1000f).coerceIn(0f, 1f)
+        val s = sqrtLut(hlGammaLut, 0.2627f * fr + 0.6780f * fg + 0.0593f * fb)
+        out[0] = sqrtLut(hlOetfLut, fr * s)
+        out[1] = sqrtLut(hlOetfLut, fg * s)
+        out[2] = sqrtLut(hlOetfLut, fb * s)
+    }
+
+    // Mean highlightWeight over an RGBA8 frame.
+    private fun highlightArea(sdr: ByteArray, w: Int, h: Int): Float {
+        var sum = 0.0
+        val n = w * h
+        for (i in 0 until n) {
+            val p = i * 4
+            val ir = sdr[p].toInt() and 0xFF
+            val ig = sdr[p + 1].toInt() and 0xFF
+            val ib = sdr[p + 2].toInt() and 0xFF
+            if (maxOf(ir, maxOf(ig, ib)) < 217) continue // <= 0.85 * 255: weight 0
+            sum += highlightWeight(ir / 255f, ig / 255f, ib / 255f)
+        }
+        return if (n > 0) (sum / n).toFloat() else 0f
     }
 
     // Interpolated OETF lookup (see buildLuts). `signal` is display/scene-linear
@@ -580,8 +641,21 @@ class HdrVideoEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             throw IllegalArgumentException("sdrRgba ${sdr.size} < ${w * h * 4} (${w}x$h)")
         }
 
+        val useHighlight = hdr && upliftMix < 1f
+        if (useHighlight) {
+            highlightStrength = smoothHighlightStrength(
+                highlightStrength,
+                highlightStrengthForArea(highlightArea(sdr, w, h)),
+                fps.toFloat(),
+            )
+        }
+        val hs = highlightStrength
+        val mix = upliftMix
+
         var clipped = 0
         val rgb = FloatArray(3)
+        val hl = FloatArray(3)
+        val hi = FloatArray(3)
         for (y in 0 until h) {
             val yRowBase = yBase + y * yRowStride
             val cRow = y / 2
@@ -628,6 +702,25 @@ class HdrVideoEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         r = oetf(r * comp * HLG_SDR_WHITE_SCENE)
                         g = oetf(g * comp * HLG_SDR_WHITE_SCENE)
                         b = oetf(b * comp * HLG_SDR_WHITE_SCENE)
+                        if (useHighlight) {
+                            // Blend in the highlight rendering (see companion).
+                            lin709to2020(srgbLin[ir], srgbLin[ig], srgbLin[ib], rgb)
+                            val nr = rgb[0] * HIGHLIGHT_SDR_WHITE_NITS
+                            val ng = rgb[1] * HIGHLIGHT_SDR_WHITE_NITS
+                            val nb = rgb[2] * HIGHLIGHT_SDR_WHITE_NITS
+                            hlgFromNits2020(nr, ng, nb, hl)
+                            if (hs > 0f && maxOf(ir, maxOf(ig, ib)) >= 217) {
+                                val wgt = highlightWeight(ir / 255f, ig / 255f, ib / 255f)
+                                if (wgt > 0f) {
+                                    val m = 1f + (HIGHLIGHT_BOOST - 1f) * wgt
+                                    hlgFromNits2020(nr * m, ng * m, nb * m, hi)
+                                    for (c in 0 until 3) hl[c] += (hi[c] - hl[c]) * hs
+                                }
+                            }
+                            r = mix * r + (1f - mix) * hl[0]
+                            g = mix * g + (1f - mix) * hl[1]
+                            b = mix * b + (1f - mix) * hl[2]
+                        }
                     }
                 } else {
                     // SDR checkpoint: keep gamma-encoded sRGB as R'G'B'.
@@ -701,6 +794,40 @@ class HdrVideoEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         // reads brighter in an ffmpeg-style HLG->SDR preview. The phone's
         // adaptive tone-map absorbs the anchor anyway.
         const val HLG_SDR_WHITE_SCENE = 0.5f
+
+        // ---- highlight HLG ----
+        // The "highlight" HLG rendering, blended with the one above by
+        // upliftMix (1.0 == that one only). Same as the promo project's
+        // scripts/hdr_convert3.py. KEEP IN SYNC with hdr_color_math.dart
+        // (reference + docs) and HdrVideoEncoderPlugin.m.
+        const val HIGHLIGHT_SDR_WHITE_NITS = 203f // BT.2408: SDR white, not lifted
+        const val HIGHLIGHT_BOOST = 3.5f // pure white: 203 -> ~710 nits
+        const val HIGHLIGHT_AREA_START = 0.05f
+        const val HIGHLIGHT_AREA_END = 0.30f
+        const val HIGHLIGHT_MIN_STRENGTH = 0.25f
+        const val HIGHLIGHT_SMOOTH_SECONDS = 0.5f
+
+        // 0..1: ramps in above 85% of the brightest channel; full for white,
+        // ~half for a saturated bright colour.
+        fun highlightWeight(sr: Float, sg: Float, sb: Float): Float {
+            val mx = maxOf(sr, maxOf(sg, sb))
+            val mn = minOf(sr, minOf(sg, sb))
+            return smoothstep(0.85f, 1f, mx) * (0.45f + 0.55f * mn / maxOf(mx, 1.0e-6f))
+        }
+
+        fun highlightStrengthForArea(area: Float): Float {
+            if (area <= HIGHLIGHT_AREA_START) return 1f
+            val k = 1f - (1f - HIGHLIGHT_MIN_STRENGTH) * (area - HIGHLIGHT_AREA_START) /
+                (HIGHLIGHT_AREA_END - HIGHLIGHT_AREA_START)
+            return maxOf(HIGHLIGHT_MIN_STRENGTH, k)
+        }
+
+        // previous < 0 means "first frame" (take target as is).
+        fun smoothHighlightStrength(previous: Float, target: Float, fps: Float): Float {
+            if (previous < 0f) return target
+            val a = 1f / (HIGHLIGHT_SMOOTH_SECONDS * (if (fps > 0f) fps else 30f))
+            return previous + (target - previous) * a
+        }
 
         fun srgbToLinear(c: Float): Float =
             if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)

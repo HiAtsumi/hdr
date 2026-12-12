@@ -4,6 +4,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <dispatch/dispatch.h>
 #import <math.h>
 #import <string.h>
 
@@ -87,6 +88,139 @@ static const float kSdrWhiteNits = 203.0f;
 // anchor anyway. KEEP IN SYNC with hdr_color_math.dart / the Kotlin encoder.
 static const float kHlgSdrWhiteScene = 0.5f;
 
+// ---- BEGIN fast lookups ----
+// Per-pixel powf/logf dominate the HLG conversion time, so the hot loops use
+// tables built once: sRGB byte -> linear (exact, the input is 8-bit), and the
+// HLG OETF and Yd^(-1/6) indexed by sqrt(x) (so the steep part near black is
+// sampled finely; interpolation error < 1e-6 of signal, far below a 10-bit
+// step). Same tables as the Kotlin encoder's.
+#define HDR_SQRT_LUT_N 4096
+static float gSrgbLin[256];
+static float gHlgOetfBySqrt[HDR_SQRT_LUT_N + 1];
+static float gGamma6BySqrt[HDR_SQRT_LUT_N + 1];  // Yd^(-1/6), Yd floored at 1e-6
+
+static void HdrInitLuts(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    for (int i = 0; i < 256; i++) gSrgbLin[i] = srgbToLinear(i / 255.0f);
+    for (int i = 0; i <= HDR_SQRT_LUT_N; i++) {
+      float q = (float)i / HDR_SQRT_LUT_N;
+      gHlgOetfBySqrt[i] = hlgOetf(q * q);
+      gGamma6BySqrt[i] = powf(fmaxf(q, 1.0e-3f), -1.0f / 3.0f);  // sqrt(1e-6) floor
+    }
+  });
+}
+
+static inline float SqrtLut(const float *lut, float x) {
+  float pos = sqrtf(fminf(fmaxf(x, 0.0f), 1.0f)) * HDR_SQRT_LUT_N;
+  int i = (int)pos;
+  if (i >= HDR_SQRT_LUT_N) return lut[HDR_SQRT_LUT_N];
+  return lut[i] + (lut[i + 1] - lut[i]) * (pos - (float)i);
+}
+
+// hlgOetf via the table (HdrInitLuts must have run).
+static inline float hlgOetfFast(float e) { return SqrtLut(gHlgOetfBySqrt, e); }
+// ---- END fast lookups ----
+
+// ---- BEGIN highlight HLG ----
+// The "highlight" HLG rendering, blended with the one above by "upliftMix"
+// (1.0 == the rendering above only). Same as the promo project's
+// scripts/hdr_convert3.py. KEEP IN SYNC with hdr_color_math.dart (reference +
+// docs) and the Kotlin encoder.
+static const float kHighlightSdrWhiteNits = 203.0f;  // BT.2408: SDR white, not lifted
+static const float kHighlightBoost = 3.5f;           // pure white: 203 -> ~710 nits
+static const float kHighlightAreaStart = 0.05f;      // glowing area at full strength
+static const float kHighlightAreaEnd = 0.30f;        // ... and at the weakest
+static const float kHighlightMinStrength = 0.25f;
+static const float kHighlightSmoothSeconds = 0.5f;
+
+// 0..1: how strongly a pixel glows — ramps in above 85% of its brightest
+// channel; full for white, ~half for a saturated bright colour.
+static inline float highlightWeightf(float sr, float sg, float sb) {
+  float mx = fmaxf(sr, fmaxf(sg, sb));
+  if (mx <= 0.85f) return 0.0f;
+  float mn = fminf(sr, fminf(sg, sb));
+  float t = (mx - 0.85f) / 0.15f;
+  if (t > 1.0f) t = 1.0f;
+  t = t * t * (3.0f - 2.0f * t);
+  return t * (0.45f + 0.55f * mn / fmaxf(mx, 1.0e-6f));
+}
+
+// BT.2020 display light (nits) -> HLG signal via the inverse EOTF of a
+// 1000-nit HLG display (system gamma 1.2: E = Fd * Yd^(-1/6)) and the OETF.
+static inline void hlgFromNits2020f(float r, float g, float b, float *er, float *eg, float *eb) {
+  float fr = fminf(fmaxf(r / 1000.0f, 0.0f), 1.0f);
+  float fg = fminf(fmaxf(g / 1000.0f, 0.0f), 1.0f);
+  float fb = fminf(fmaxf(b / 1000.0f, 0.0f), 1.0f);
+  float s = SqrtLut(gGamma6BySqrt, 0.2627f * fr + 0.6780f * fg + 0.0593f * fb);
+  *er = hlgOetfFast(fr * s);
+  *eg = hlgOetfFast(fg * s);
+  *eb = hlgOetfFast(fb * s);
+}
+
+// Boost strength for a frame whose mean highlightWeightf is `area`.
+static inline float highlightStrengthForAreaf(float area) {
+  if (area <= kHighlightAreaStart) return 1.0f;
+  float k = 1.0f - (1.0f - kHighlightMinStrength) * (area - kHighlightAreaStart) /
+                       (kHighlightAreaEnd - kHighlightAreaStart);
+  return fmaxf(kHighlightMinStrength, k);
+}
+
+// One smoothing step; previous < 0 means "first frame" (take target as is).
+static inline float smoothHighlightStrengthf(float previous, float target, float fps) {
+  if (previous < 0.0f) return target;
+  float a = 1.0f / (kHighlightSmoothSeconds * (fps > 0.0f ? fps : 30.0f));
+  return previous + (target - previous) * a;
+}
+
+// Replaces *e (the uplift rendering's HLG signal) with
+// mix * *e + (1 - mix) * the highlight rendering of sRGB (sr,sg,sb) (0..1),
+// whose linear values (BT.709, unboosted) are (lr,lg,lb).
+static inline void blendHighlightf(float sr, float sg, float sb, float lr, float lg, float lb,
+                                   float strength, float mix, float *er, float *eg, float *eb) {
+  float r = lr, g = lg, b = lb;
+  lin709ToLin2020(&r, &g, &b);
+  r *= kHighlightSdrWhiteNits;
+  g *= kHighlightSdrWhiteNits;
+  b *= kHighlightSdrWhiteNits;
+  float hr, hg, hb;
+  hlgFromNits2020f(r, g, b, &hr, &hg, &hb);
+  float w = highlightWeightf(sr, sg, sb);
+  if (w > 0.0f && strength > 0.0f) {
+    float m = 1.0f + (kHighlightBoost - 1.0f) * w;
+    float ir, ig, ib;
+    hlgFromNits2020f(r * m, g * m, b * m, &ir, &ig, &ib);
+    hr += (ir - hr) * strength;
+    hg += (ig - hg) * strength;
+    hb += (ib - hb) * strength;
+  }
+  *er = mix * *er + (1.0f - mix) * hr;
+  *eg = mix * *eg + (1.0f - mix) * hg;
+  *eb = mix * *eb + (1.0f - mix) * hb;
+}
+
+// Mean highlightWeightf over a w x h 8-bit 4-channel frame; rOff/gOff/bOff
+// are the channel byte offsets (RGBA: 0,1,2; BGRA: 2,1,0).
+static float HighlightAreaOfFrame(const uint8_t *base, size_t stride, int w, int h,
+                                  int rOff, int gOff, int bOff) {
+  if (w <= 0 || h <= 0) return 0.0f;
+  double sum = 0.0;
+  for (int y = 0; y < h; y++) {
+    const uint8_t *row = base + (size_t)y * stride;
+    float rowSum = 0.0f;
+    for (int x = 0; x < w; x++) {
+      const uint8_t *p = row + x * 4;
+      uint8_t r = p[rOff], g = p[gOff], b = p[bOff];
+      uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      if (mx < 217) continue;  // <= 0.85 * 255: weight 0
+      rowSum += highlightWeightf(r / 255.0f, g / 255.0f, b / 255.0f);
+    }
+    sum += rowSum;
+  }
+  return (float)(sum / ((double)w * h));
+}
+// ---- END highlight HLG ----
+
 typedef NS_ENUM(NSInteger, HdrTransferMode) { HdrTransferSdr709 = 0, HdrTransferHlg = 1, HdrTransferPq = 2 };
 typedef NS_ENUM(NSInteger, HdrPrimariesMode) { HdrPrimaries709 = 0, HdrPrimariesP3 = 1, HdrPrimaries2020 = 2 };
 
@@ -109,6 +243,11 @@ typedef NS_ENUM(NSInteger, HdrPrimariesMode) { HdrPrimaries709 = 0, HdrPrimaries
 @property(nonatomic) float maxCll;   // nits, 0 == unset
 @property(nonatomic) float maxFall;  // nits, 0 == unset
 @property(nonatomic) float sdrWhiteNits;  // PQ anchor, default kSdrWhiteNits
+// HLG + BT.2020 only: weight of the uplift rendering vs the highlight one
+// (see "highlight HLG" above); 1.0 == uplift only.
+@property(nonatomic) float upliftMix;
+// Smoothed highlight boost strength of the last frame; < 0 before the first.
+@property(nonatomic) float highlightStrength;
 
 // Audio passthrough for setup:/appendFrame:/finish: (the per-frame path —
 // see convertVideo: for the equivalent on that pipeline). The source audio
@@ -724,6 +863,10 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
                          args[@"maxFrameAverageLightLevel"] == nil
                      ? 0.0f
                      : [args[@"maxFrameAverageLightLevel"] floatValue];
+  self.upliftMix = (args[@"upliftMix"] == nil || args[@"upliftMix"] == [NSNull null])
+                       ? 1.0f
+                       : fminf(fmaxf([args[@"upliftMix"] floatValue], 0.0f), 1.0f);
+  self.highlightStrength = -1.0f;
   self.sdrWhiteNits = args[@"sdrWhiteNits"] == [NSNull null] || args[@"sdrWhiteNits"] == nil
                           ? kSdrWhiteNits
                           : [args[@"sdrWhiteNits"] floatValue];
@@ -980,6 +1123,11 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
     if (self.transfer == HdrTransferSdr709) {
       [self fillBgra:pb sdr:sdrBytes];
     } else {
+      if (self.transfer == HdrTransferHlg && self.primaries == HdrPrimaries2020 && self.upliftMix < 1.0f) {
+        float area = HighlightAreaOfFrame(sdrBytes, (size_t)self.width * 4, self.width, self.height, 0, 1, 2);
+        self.highlightStrength =
+            smoothHighlightStrengthf(self.highlightStrength, highlightStrengthForAreaf(area), (float)self.fps);
+      }
       [self fillHalf:pb sdr:sdrBytes];
     }
     CVPixelBufferUnlockBaseAddress(pb, 0);
@@ -1043,6 +1191,9 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
   float maxFall = (args[@"maxFrameAverageLightLevel"] == nil || args[@"maxFrameAverageLightLevel"] == [NSNull null])
                       ? 0.0f
                       : [args[@"maxFrameAverageLightLevel"] floatValue];
+  float upliftMix = (args[@"upliftMix"] == nil || args[@"upliftMix"] == [NSNull null])
+                        ? 1.0f
+                        : fminf(fmaxf([args[@"upliftMix"] floatValue], 0.0f), 1.0f);
   float sdrWhiteNits = (args[@"sdrWhiteNits"] == nil || args[@"sdrWhiteNits"] == [NSNull null])
                             ? kSdrWhiteNits
                             : [args[@"sdrWhiteNits"] floatValue];
@@ -1347,6 +1498,8 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
 
     // ---- Frame loop ----
     int frameIdx = 0;
+    float highlightStrength = -1.0f;  // smoothed across frames, see smoothHighlightStrengthf
+    BOOL useHighlight = transfer == HdrTransferHlg && primaries == HdrPrimaries2020 && upliftMix < 1.0f;
     BOOL failed = NO;
     NSString *failCode = nil;
     NSString *failMessage = nil;
@@ -1404,6 +1557,11 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
                           readW:readW
                           readH:readH];
         } else {
+          if (useHighlight) {
+            float area = HighlightAreaOfFrame(srcBase, srcStride, readW, readH, 2, 1, 0);
+            highlightStrength =
+                smoothHighlightStrengthf(highlightStrength, highlightStrengthForAreaf(area), (float)fps);
+          }
           [self fillHalfDirect:dstPb
                           width:width
                          height:height
@@ -1412,6 +1570,8 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
                      saturation:saturation
                     cllLimitNits:(maxCll > 0.0f ? maxCll : 10000.0f)
                    sdrWhiteNits:sdrWhiteNits
+                      upliftMix:(useHighlight ? upliftMix : 1.0f)
+              highlightStrength:highlightStrength
                        transfer:transfer
                       primaries:primaries
                         srcBase:srcBase
@@ -1594,12 +1754,15 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
              saturation:(float)sat
            cllLimitNits:(float)cllLimitNits
            sdrWhiteNits:(float)sdrWhiteNits
+              upliftMix:(float)upliftMix
+      highlightStrength:(float)highlightStrength
                transfer:(HdrTransferMode)tf
               primaries:(HdrPrimariesMode)pm
                 srcBase:(const uint8_t *)srcBase
               srcStride:(size_t)srcStride
                   readW:(int)readW
                   readH:(int)readH {
+  HdrInitLuts();
   __fp16 *base = (__fp16 *)CVPixelBufferGetBaseAddress(pb);
   size_t stride = CVPixelBufferGetBytesPerRow(pb);  // bytes
 
@@ -1611,9 +1774,10 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
       float sg = srow[x * 4 + 1] / 255.0f;
       float sr = srow[x * 4 + 2] / 255.0f;
       float k = glowFactorf(fminf(sr, fminf(sg, sb)), knee, maxBoost);
-      float r = srgbToLinear(sr) * k;
-      float g = srgbToLinear(sg) * k;
-      float b = srgbToLinear(sb) * k;
+      float lr = gSrgbLin[srow[x * 4 + 2]], lg = gSrgbLin[srow[x * 4 + 1]], lb = gSrgbLin[srow[x * 4 + 0]];
+      float r = lr * k;
+      float g = lg * k;
+      float b = lb * k;
 
       if (sat != 1.0f) {
         float yy = 0.2126f * r + 0.7152f * g + 0.0722f * b;
@@ -1635,9 +1799,12 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
         float yl = 0.2627f * r + 0.6780f * g + 0.0593f * b;  // BT.2020 luma
         float comp = powf(fmaxf(yl, 1.0e-4f), -1.0f / 3.0f);
         if (comp > 2.5f) comp = 2.5f;
-        er = hlgOetf(r * comp * kHlgSdrWhiteScene);
-        eg = hlgOetf(g * comp * kHlgSdrWhiteScene);
-        eb = hlgOetf(b * comp * kHlgSdrWhiteScene);
+        er = hlgOetfFast(r * comp * kHlgSdrWhiteScene);
+        eg = hlgOetfFast(g * comp * kHlgSdrWhiteScene);
+        eb = hlgOetfFast(b * comp * kHlgSdrWhiteScene);
+        if (upliftMix < 1.0f) {
+          blendHighlightf(sr, sg, sb, lr, lg, lb, highlightStrength, upliftMix, &er, &eg, &eb);
+        }
       }
 
       drow[x * 4 + 0] = (__fp16)er;
@@ -1708,6 +1875,7 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
 // with a uniform whiteness-driven glow (a pure function of the sRGB value).
 // Alpha forced opaque (HDR video has no alpha).
 - (void)fillHalf:(CVPixelBufferRef)pb sdr:(const uint8_t *)sdr {
+  HdrInitLuts();
   __fp16 *base = (__fp16 *)CVPixelBufferGetBaseAddress(pb);
   size_t stride = CVPixelBufferGetBytesPerRow(pb);  // bytes
   int w = self.width, h = self.height;
@@ -1718,6 +1886,8 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
   float sdrWhiteNits = self.sdrWhiteNits;
   HdrTransferMode tf = self.transfer;
   HdrPrimariesMode pm = self.primaries;
+  float upliftMix = (tf == HdrTransferHlg && pm == HdrPrimaries2020) ? self.upliftMix : 1.0f;
+  float highlightStrength = self.highlightStrength;
 
   for (int y = 0; y < h; y++) {
     const uint8_t *srow = sdr + (size_t)y * w * 4;
@@ -1727,9 +1897,10 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
       float sg = srow[x * 4 + 1] / 255.0f;
       float sb = srow[x * 4 + 2] / 255.0f;
       float k = glowFactorf(fminf(sr, fminf(sg, sb)), knee, maxBoost);
-      float r = srgbToLinear(sr) * k;
-      float g = srgbToLinear(sg) * k;
-      float b = srgbToLinear(sb) * k;
+      float lr = gSrgbLin[srow[x * 4 + 0]], lg = gSrgbLin[srow[x * 4 + 1]], lb = gSrgbLin[srow[x * 4 + 2]];
+      float r = lr * k;
+      float g = lg * k;
+      float b = lb * k;
 
       // Luma-preserving saturation nudge in linear light (see hdr_color_math).
       if (sat != 1.0f) {
@@ -1756,9 +1927,12 @@ static BOOL ShiftAllChunkOffsets(NSMutableData *moov, uint32_t delta) {
         float yl = 0.2627f * r + 0.6780f * g + 0.0593f * b;  // BT.2020 luma
         float comp = powf(fmaxf(yl, 1.0e-4f), -1.0f / 3.0f);
         if (comp > 2.5f) comp = 2.5f;  // don't lift near-black arbitrarily far
-        er = hlgOetf(r * comp * kHlgSdrWhiteScene);
-        eg = hlgOetf(g * comp * kHlgSdrWhiteScene);
-        eb = hlgOetf(b * comp * kHlgSdrWhiteScene);
+        er = hlgOetfFast(r * comp * kHlgSdrWhiteScene);
+        eg = hlgOetfFast(g * comp * kHlgSdrWhiteScene);
+        eb = hlgOetfFast(b * comp * kHlgSdrWhiteScene);
+        if (upliftMix < 1.0f) {
+          blendHighlightf(sr, sg, sb, lr, lg, lb, highlightStrength, upliftMix, &er, &eg, &eb);
+        }
       }
 
       drow[x * 4 + 0] = (__fp16)er;

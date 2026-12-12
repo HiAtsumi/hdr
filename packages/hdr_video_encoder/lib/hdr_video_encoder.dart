@@ -134,11 +134,18 @@ class HdrVideoEncoder {
     // brightens the WHOLE frame uniformly, unlike [maxBoost]/[glowKnee],
     // which only affect pixels above the knee. Ignored for HLG.
     double sdrWhiteNits = kSdrWhiteNits,
+    // HLG + BT.2020 only: weight (0..1) of the "uplift" rendering (the glow
+    // above, shadows lifted) blended with the "highlight" rendering (BT.2408
+    // placement, shadows not lifted, bright near-white cores boosted, scaled
+    // down per frame when much of the frame is bright) — see
+    // encodeBlendedHlgPixel in src/hdr_color_math.dart. 1.0 == uplift only.
+    double upliftMix = 1.0,
   }) async {
     assert(width % 2 == 0 && height % 2 == 0, 'HEVC needs even dimensions');
     assert(maxBoost >= 1.0, 'maxBoost must be >= 1.0');
     assert(saturation > 0.0, 'saturation must be > 0');
     assert(sdrWhiteNits > 0.0, 'sdrWhiteNits must be > 0');
+    assert(upliftMix >= 0.0 && upliftMix <= 1.0, 'upliftMix must be in 0..1');
     _width = width;
     _height = height;
     await _channel.invokeMethod<void>('setup', <String, Object?>{
@@ -156,6 +163,7 @@ class HdrVideoEncoder {
       'maxContentLightLevel': maxContentLightLevel,
       'maxFrameAverageLightLevel': maxFrameAverageLightLevel,
       'sdrWhiteNits': sdrWhiteNits,
+      'upliftMix': upliftMix,
     });
   }
 
@@ -218,6 +226,8 @@ class HdrVideoEncoder {
     double? maxContentLightLevel,
     double? maxFrameAverageLightLevel,
     double sdrWhiteNits = kSdrWhiteNits,
+    // See [setup].
+    double upliftMix = 1.0,
   }) async {
     await _channel.invokeMethod<void>('convertVideo', <String, Object?>{
       'inputPath': inputPath,
@@ -234,6 +244,7 @@ class HdrVideoEncoder {
       'maxContentLightLevel': maxContentLightLevel,
       'maxFrameAverageLightLevel': maxFrameAverageLightLevel,
       'sdrWhiteNits': sdrWhiteNits,
+      'upliftMix': upliftMix,
     });
   }
 

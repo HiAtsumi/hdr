@@ -3,11 +3,11 @@ PODS:
     - Flutter
     - FlutterMacOS
   - Flutter (1.0.0)
-  - Google-Mobile-Ads-SDK (13.3.0):
+  - Google-Mobile-Ads-SDK (13.13.0):
     - GoogleUserMessagingPlatform (>= 1.1)
-  - google_mobile_ads (9.0.0):
+  - google_mobile_ads (9.3.0):
     - Flutter
-    - Google-Mobile-Ads-SDK (~> 13.3.0)
+    - Google-Mobile-Ads-SDK (~> 13.13)
     - webview_flutter_wkwebview
   - GoogleUserMessagingPlatform (3.1.0)
   - hdr_converter (0.1.0):
@@ -71,15 +71,15 @@ EXTERNAL SOURCES:
 SPEC CHECKSUMS:
   audioplayers_darwin: f15e209a3e856d1a7edcf98dc029f484fead2242
   Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
-  Google-Mobile-Ads-SDK: 7692126a35ed859f20635af281c50a2162be8bea
-  google_mobile_ads: e0c300fcd472c3fa5a00d6cca8b0c65bbbb15faf
+  Google-Mobile-Ads-SDK: 868e0a62cf09e990ce7ac0a593072857a1ba83a3
+  google_mobile_ads: 288c947ebe5daefc98312b284957dc2deb1179fe
   GoogleUserMessagingPlatform: befe603da6501006420c206222acd449bba45a9c
   hdr_converter: ee6b8487dadad0496dcf4c983190d0076049bb2f
   hdr_video_encoder: 91dde7aaec66d19d065551672acc0e5ee7158e0e
-  image_picker_ios: 4f2f91b01abdb52842a8e277617df877e40f905b
-  share_plus: 8b6f8b3447e494cca5317c8c3073de39b3600d1f
+  image_picker_ios: 3b5c3761ec7755e83b659fd65c7f03c9c7f25d6c
+  share_plus: 796a4b55a883a34f4f1ff7bbd19436879a5055db
   url_launcher_ios: bb13df5870e8c4234ca12609d04010a21be43dfa
-  video_player_avfoundation: e54d03b3b19f64f2c557354f72ce538387541ba6
+  video_player_avfoundation: 0803e6ee514cb36b692b87fdac8020142ee6eef8
   webview_flutter_wkwebview: 29eb20d43355b48fe7d07113835b9128f84e3af4
 
 PODFILE CHECKSUM: c6530074811a999ee959392a7a40f3dd7b6fb457

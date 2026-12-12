@@ -30,7 +30,8 @@ migrate_working_dir/
 .flutter-plugins-dependencies
 .pub-cache/
 .pub/
-/build/
+# Build output of the app and of every vendored package / platform folder
+build/
 /coverage/
 
 # Library packages don't pin dependency versions the way the app does.
